@@ -1,0 +1,63 @@
+name: build-windows-sdk  
+  
+on:  
+  workflow_dispatch:  
+  push:  
+    branches: [ main ]  
+  
+jobs:  
+  build-windows:  
+    runs-on: windows-latest  
+    env:  
+      CGO_ENABLED: "1"  
+      GOOS: windows  
+      GOEXPERIMENT: greenteagc  
+      WARP_VERSION: 0.0.1-dev.0  
+    steps:  
+      - name: Checkout  
+        uses: actions/checkout@v4  
+  
+      - name: Setup Go  
+        uses: actions/setup-go@v5  
+        with:  
+          go-version: "1.27.4"  
+          cache-dependency-path: cgo/go.sum  
+  
+      - name: Install llvm-mingw  
+        run: choco install llvm-mingw -y  
+  
+      - name: Generate C ABI sources  
+        working-directory: cgo  
+        run: go run ./gen  
+  
+      - name: Build windows amd64 DLL  
+        working-directory: cgo  
+        env:  
+          GOARCH: amd64  
+          CC: x86_64-w64-mingw32-gcc  
+        run: |  
+          New-Item -ItemType Directory -Force -Path build/windows/amd64  
+          go build -trimpath -buildmode=c-shared -ldflags "-s -w -X github.com/urnetwork/sdk.Version=$env:WARP_VERSION -buildid=" -o build/windows/amd64/URnetworkSdk.dll .  
+          Remove-Item -Force -ErrorAction SilentlyContinue build/windows/amd64/URnetworkSdk.h  
+          Copy-Item include/urnetwork_sdk.h, include/urnetwork_sdk.hpp, include/urnetwork_sdk.def build/windows/amd64/  
+  
+      - name: Build windows arm64 DLL  
+        working-directory: cgo  
+        env:  
+          GOARCH: arm64  
+          CC: aarch64-w64-mingw32-clang  
+        run: |  
+          New-Item -ItemType Directory -Force -Path build/windows/arm64  
+          go build -trimpath -buildmode=c-shared -ldflags "-s -w -X github.com/urnetwork/sdk.Version=$env:WARP_VERSION -buildid=" -o build/windows/arm64/URnetworkSdk.dll .  
+          Remove-Item -Force -ErrorAction SilentlyContinue build/windows/arm64/URnetworkSdk.h  
+          Copy-Item include/urnetwork_sdk.h, include/urnetwork_sdk.hpp, include/urnetwork_sdk.def build/windows/arm64/  
+  
+      - name: Package URnetworkSdkWindows.zip  
+        working-directory: cgo/build  
+        run: Compress-Archive -Path windows -DestinationPath URnetworkSdkWindows.zip -Force  
+  
+      - name: Upload artifact  
+        uses: actions/upload-artifact@v4  
+        with:  
+          name: URnetworkSdkWindows  
+          path: cgo/build/URnetworkSdkWindows.zip
