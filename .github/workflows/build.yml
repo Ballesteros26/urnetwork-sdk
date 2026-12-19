@@ -6,58 +6,76 @@ on:
     branches: [ main ]  
   
 jobs:  
-  build-windows:  
+  build:  
     runs-on: windows-latest  
     env:  
-      CGO_ENABLED: "1"  
-      GOOS: windows  
       GOEXPERIMENT: greenteagc  
-      WARP_VERSION: 0.0.1-dev.0  
     steps:  
-      - name: Checkout  
+      - name: Checkout sdk  
         uses: actions/checkout@v4  
+        with:  
+          path: sdk  
+  
+      - name: Clone sibling module connect  
+        run: git clone --depth 1 https://github.com/urnetwork/connect connect  
+  
+      - name: Clone sibling module glog  
+        run: git clone --depth 1 https://github.com/urnetwork/glog glog  
+  
+      - name: Clone sibling module quic-go  
+        run: git clone --depth 1 https://github.com/urnetwork/quic-go quic-go  
+  
+      - name: Clone sibling module goidenticons  
+        run: git clone --depth 1 https://github.com/urnetwork/goidenticons goidenticons  
+  
+      - name: Clone sibling module gvisor  
+        run: git clone --depth 1 https://github.com/urnetwork/gvisor gvisor  
+  
+      - name: Clone sibling module proxy  
+        run: git clone --depth 1 https://github.com/urnetwork/proxy proxy  
+  
+      - name: Clone sibling module userwireguard  
+        run: git clone --depth 1 https://github.com/urnetwork/userwireguard userwireguard  
   
       - name: Setup Go  
         uses: actions/setup-go@v5  
         with:  
-          go-version: "1.27.4"  
-          cache-dependency-path: cgo/go.sum  
+          go-version-file: sdk/go.mod  
+          cache-dependency-path: sdk/go.sum  
   
-      - name: Install llvm-mingw  
-        run: choco install llvm-mingw -y  
+      - name: Install mingw-w64 toolchain  
+        run: choco install mingw --yes  
   
-      - name: Generate C ABI sources  
-        working-directory: cgo  
-        run: go run ./gen  
+      - name: Install llvm-mingw toolchain  
+        shell: pwsh  
+        run: Invoke-WebRequest -Uri https://github.com/mstorsjo/llvm-mingw/releases/download/20240619/llvm-mingw-20240619-ucrt-x86_64.zip -OutFile llvm-mingw.zip  
   
-      - name: Build windows amd64 DLL  
-        working-directory: cgo  
-        env:  
-          GOARCH: amd64  
-          CC: x86_64-w64-mingw32-gcc  
-        run: |  
-          New-Item -ItemType Directory -Force -Path build/windows/amd64  
-          go build -trimpath -buildmode=c-shared -ldflags "-s -w -X github.com/urnetwork/sdk.Version=$env:WARP_VERSION -buildid=" -o build/windows/amd64/URnetworkSdk.dll .  
-          Remove-Item -Force -ErrorAction SilentlyContinue build/windows/amd64/URnetworkSdk.h  
-          Copy-Item include/urnetwork_sdk.h, include/urnetwork_sdk.hpp, include/urnetwork_sdk.def build/windows/amd64/  
+      - name: Extract llvm-mingw  
+        shell: pwsh  
+        run: Expand-Archive -Path llvm-mingw.zip -DestinationPath llvm-mingw  
   
-      - name: Build windows arm64 DLL  
-        working-directory: cgo  
-        env:  
-          GOARCH: arm64  
-          CC: aarch64-w64-mingw32-clang  
-        run: |  
-          New-Item -ItemType Directory -Force -Path build/windows/arm64  
-          go build -trimpath -buildmode=c-shared -ldflags "-s -w -X github.com/urnetwork/sdk.Version=$env:WARP_VERSION -buildid=" -o build/windows/arm64/URnetworkSdk.dll .  
-          Remove-Item -Force -ErrorAction SilentlyContinue build/windows/arm64/URnetworkSdk.h  
-          Copy-Item include/urnetwork_sdk.h, include/urnetwork_sdk.hpp, include/urnetwork_sdk.def build/windows/arm64/  
+      - name: Add llvm-mingw to PATH  
+        shell: pwsh  
+        run: Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE\llvm-mingw\llvm-mingw-20240619-ucrt-x86_64\bin"  
+  
+      - name: Generate cgo ABI  
+        shell: bash  
+        run: cd sdk/cgo && go run ./gen  
+  
+      - name: Build windows amd64 dll  
+        shell: bash  
+        run: cd sdk/cgo && make build_windows_amd64  
+  
+      - name: Build windows arm64 dll  
+        shell: bash  
+        run: cd sdk/cgo && make build_windows_arm64  
   
       - name: Package URnetworkSdkWindows.zip  
-        working-directory: cgo/build  
-        run: Compress-Archive -Path windows -DestinationPath URnetworkSdkWindows.zip -Force  
+        shell: pwsh  
+        run: Compress-Archive -Path sdk\cgo\build\windows -DestinationPath sdk\cgo\build\URnetworkSdkWindows.zip -Force  
   
       - name: Upload artifact  
         uses: actions/upload-artifact@v4  
         with:  
           name: URnetworkSdkWindows  
-          path: cgo/build/URnetworkSdkWindows.zip
+          path: sdk/cgo/build/URnetworkSdkWindows.zip
