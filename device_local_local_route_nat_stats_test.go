@@ -19,8 +19,14 @@ import (
 // it reads the multi client's nat: admitted, its udp flow, and the device's
 // nat ledger. With the nat ledger shrunk to less than a flow's claim, a new
 // local flow is refused and counted as the nat ledger's refusal, not the
-// transfer root's, while the open flow carries on.
+// transfer root's, while the open flow carries on. It runs in a fresh
+// process: the device's gates read the process's memory, which in a process
+// that ran other tests holds theirs, and with 24 MiB of it the device refused
+// the anchor's first packet.
 func TestDeviceLocalRouteNatStatsReadTheConnectedMultiClientsLocalNat(t *testing.T) {
+	if scratchDeviceInFreshProcess(t) {
+		return
+	}
 	memoryBoundIosNatSetProcessTarget(t)
 	anchorIp := net.IPv4(198, 51, 100, 1).To4()
 	destinationIp := net.IPv4(203, 0, 113, 12).To4()
@@ -105,7 +111,9 @@ func TestDeviceLocalRouteNatStatsReadTheConnectedMultiClientsLocalNat(t *testing
 		t.Fatalf("the nat ledger reads %d of %d", stats.LedgerUsedByteCount, stats.LedgerTotalByteCount)
 	}
 
-	// room for the packets' claims, not for a udp flow's (about 31 KB)
+	// room for the packets' claims and a udp flow's own state, not for its
+	// own reader and send loop (about 35 KB), which a flow to an in-memory
+	// upstream, that no shared reader can take, falls back to
 	total := memory.nat.TotalByteCount()
 	memory.nat.SetTotalByteCount(memory.nat.UsedByteCount() + 12*1024)
 	send(craftIpv4Packet(connect.IpProtocolUdp, tunIp, 30001, destinationIp, 10001, false, []byte("ping")))

@@ -579,3 +579,201 @@ func TestMemoryReportTimelineShowsTheBrakeInsideAnInterval(t *testing.T) {
 		t.Fatalf("the summary does not mark the interval the brake engaged in:\n%s", summary)
 	}
 }
+
+// A reporter with its timeline full, a report's longest part, and the report
+// written; the fixture is its last process's.
+func memoryReportTestFullTimeline(t *testing.T, dir string) (*memoryReportTestFixture, int64) {
+	t.Helper()
+	settings := defaultMemoryReportSettings()
+	fixture := newMemoryReportTestFixture(t, settings, dir)
+	fixture.reporter.takePrevious()
+	fixture.reporter.setDevice(fixture.now, &DeviceLocal{})
+	for i := range settings.TimelineCapacity {
+		fixture.reporter.noteFootprint(fixture.advance(settings.Interval), int64(30+i%20)*memoryReportTestMib)
+		fixture.reporter.write("periodic", true)
+	}
+	info, err := os.Stat(filepath.Join(dir, memoryReportFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fixture, info.Size()
+}
+
+// A process's start reads the previous process's report for a dozen fields.
+// It allocates one buffer of the file's size and little beside it; it read
+// the file into a buffer regrown to more than twice its size and decoded the
+// whole timeline, 77 KiB for a 23-KiB report.
+func TestMemoryReportPreviousReadCostsAboutTheFile(t *testing.T) {
+	if scratchDeviceInFreshProcess(t) {
+		return
+	}
+	dir := t.TempDir()
+	_, fileByteCount := memoryReportTestFullTimeline(t, dir)
+	settings := defaultMemoryReportSettings()
+	byteCount, _ := scratchDeviceAllocationsPerCall(50, func() {
+		previous, found := readMemoryReportPrevious(filepath.Join(dir, memoryReportFileName), settings.PreviousMaxByteCount, settings.QuickDeathWindow)
+		if !found || !previous.Readable {
+			t.Fatal("the previous report did not read")
+		}
+	})
+	t.Logf("reading a report of %d bytes allocates %.0f bytes", fileByteCount, byteCount)
+	if 1.5*float64(fileByteCount) < byteCount {
+		t.Errorf("reading a report of %d bytes allocates %.0f bytes", fileByteCount, byteCount)
+	}
+}
+
+// A write streams the report into the file: beside building the report and
+// its summary it allocates less than half the json's size. It allocated a copy
+// of the json, and one of the summary.
+func TestMemoryReportWriteCopiesNoJson(t *testing.T) {
+	if scratchDeviceInFreshProcess(t) {
+		return
+	}
+	dir := t.TempDir()
+	fixture, fileByteCount := memoryReportTestFullTimeline(t, dir)
+	reporter := fixture.reporter
+	const count = 50
+	buildByteCount, _ := scratchDeviceAllocationsPerCall(count, func() {
+		reporter.report("tunnel-started", false).summary(reporter.settings)
+	})
+	writeByteCount, _ := scratchDeviceAllocationsPerCall(count, func() {
+		reporter.write("tunnel-started", false)
+	})
+	t.Logf("a write of %d bytes of json allocates %.0f bytes, %.0f of them to build the report and its summary", fileByteCount, writeByteCount, buildByteCount)
+	if float64(fileByteCount)/2 < writeByteCount-buildByteCount {
+		t.Errorf("a write of %d bytes of json allocates %.0f bytes beside the report and its summary", fileByteCount, writeByteCount-buildByteCount)
+	}
+}
+
+// A write with encoding/json's pools empty, as a phone's collector leaves
+// them between two writes (it runs many times a minute): beside building the
+// report and its summary it allocates less than half the json's size, and the
+// file holds json.Encoder's bytes. The write encoded the report in a pooled
+// buffer, and with the pool empty grew a new one to the json's size, 114 KB
+// for 23 KB of json; under -race, whose pools drop a quarter of what is put
+// back, the warm measure above saw that in about one write of four.
+func TestMemoryReportWriteCopiesNoJsonWithThePoolsEmpty(t *testing.T) {
+	if scratchDeviceInFreshProcess(t) {
+		return
+	}
+	scratchDeviceProfileEveryAllocation()
+	dir := t.TempDir()
+	fixture, fileByteCount := memoryReportTestFullTimeline(t, dir)
+	reporter := fixture.reporter
+	const count = 20
+	before := scratchDeviceReadAllocProfile()
+	for range count {
+		// two collections empty every sync.Pool
+		runtime.GC()
+		runtime.GC()
+		reporter.write("tunnel-started", false)
+	}
+	after := scratchDeviceReadAllocProfile()
+	writeSites := scratchDeviceSitesThrough(scratchDeviceWithoutHelpers(after.since(before)),
+		"github.com/urnetwork/sdk.(*extensionMemoryReporter).write")
+	besideSites := []*scratchDeviceAllocSite{}
+	for _, site := range writeSites {
+		if !scratchDeviceStackHas(site.functions,
+			"github.com/urnetwork/sdk.(*extensionMemoryReporter).report",
+			"github.com/urnetwork/sdk.(*memoryReport).summary",
+		) {
+			besideSites = append(besideSites, site)
+		}
+	}
+	besideAllocBytes, _, _ := scratchDeviceSitesSum(besideSites)
+	besideByteCount := float64(besideAllocBytes) / count
+	t.Logf("with the pools empty a write of %d bytes of json allocates %.0f bytes beside the report and its summary; top call sites:\n%s",
+		fileByteCount, besideByteCount, scratchDeviceTopCallSites(besideSites, 8))
+	if float64(fileByteCount)/2 < besideByteCount {
+		t.Errorf("with the pools empty a write of %d bytes of json allocates %.0f bytes beside the report and its summary", fileByteCount, besideByteCount)
+	}
+
+	// the bytes are json.Encoder's: v1's encoding of the report, and a newline
+	encoded, err := os.ReadFile(filepath.Join(dir, memoryReportFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report memoryReport
+	if err := json.Unmarshal(encoded, &report); err != nil {
+		t.Fatal(err)
+	}
+	var want bytes.Buffer
+	if err := json.NewEncoder(&want).Encode(&report); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encoded, want.Bytes()) {
+		t.Errorf("the report's file is not json.Encoder's bytes:\n%s\nwant\n%s", encoded, want.Bytes())
+	}
+}
+
+// The report as json for the host (ExtensionMemoryReportJson), with
+// encoding/json's pools empty as a phone's collector leaves them: beside
+// building the report it allocates about the json once, its string, and the
+// string is json.Marshal's. json.Marshal grew a pooled buffer from nothing to
+// the json's size and copied the json out of it, and the string copied it
+// again: 162 KB for 23 KB of json.
+func TestMemoryReportJsonIsTheJsonOnceWithThePoolsEmpty(t *testing.T) {
+	if scratchDeviceInFreshProcess(t) {
+		return
+	}
+	scratchDeviceProfileEveryAllocation()
+	fixture, _ := memoryReportTestFullTimeline(t, t.TempDir())
+	reporter := fixture.reporter
+	const count = 20
+	var encoded string
+	before := scratchDeviceReadAllocProfile()
+	for range count {
+		// two collections empty every sync.Pool
+		runtime.GC()
+		runtime.GC()
+		encoded = reporter.reportJson("query")
+	}
+	after := scratchDeviceReadAllocProfile()
+	// report, and not reportJson, which its name starts
+	const reportFunction = "github.com/urnetwork/sdk.(*extensionMemoryReporter).report"
+	besideSites := []*scratchDeviceAllocSite{}
+	for _, site := range scratchDeviceSitesThrough(scratchDeviceWithoutHelpers(after.since(before)),
+		"github.com/urnetwork/sdk.(*extensionMemoryReporter).reportJson") {
+		if !slices.ContainsFunc(site.functions, func(function string) bool {
+			return function == reportFunction || strings.HasPrefix(function, reportFunction+".")
+		}) {
+			besideSites = append(besideSites, site)
+		}
+	}
+	besideAllocBytes, _, _ := scratchDeviceSitesSum(besideSites)
+	besideByteCount := float64(besideAllocBytes) / count
+	t.Logf("with the pools empty the report as %d bytes of json allocates %.0f bytes beside the report; top call sites:\n%s",
+		len(encoded), besideByteCount, scratchDeviceTopCallSites(besideSites, 8))
+	if 1.5*float64(len(encoded)) < besideByteCount {
+		t.Errorf("with the pools empty the report as %d bytes of json allocates %.0f bytes beside the report", len(encoded), besideByteCount)
+	}
+	want, err := json.Marshal(reporter.report("query", false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if encoded != string(want) {
+		t.Errorf("the report's json is not json.Marshal's:\n%s\nwant\n%s", encoded, want)
+	}
+}
+
+// A report past PreviousMaxByteCount is not read whole: it is an unreadable
+// previous report, as before.
+func TestMemoryReportPreviousPastItsBoundIsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	_, fileByteCount := memoryReportTestFullTimeline(t, dir)
+	path := filepath.Join(dir, memoryReportFileName)
+	for _, c := range []struct {
+		maxByteCount int64
+		readable     bool
+	}{
+		{maxByteCount: fileByteCount, readable: true},
+		{maxByteCount: fileByteCount / 2, readable: false},
+		{maxByteCount: 0, readable: false},
+		{maxByteCount: -1, readable: false},
+	} {
+		previous, found := readMemoryReportPrevious(path, c.maxByteCount, 0)
+		if !found || previous.Readable != c.readable {
+			t.Errorf("a report of %d bytes read up to %d: found %t, readable %t, want %t", fileByteCount, c.maxByteCount, found, previous.Readable, c.readable)
+		}
+	}
+}

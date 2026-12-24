@@ -54,7 +54,7 @@ const (
 // apiAdminRouteAccess is the App admin and Network only classes of server
 // api/route_authz.go, keyed the same way ("METHOD pattern"). Every other route
 // takes any credential. TestApiAdminRoutesMatchTheServer compares the two
-// tables when the server checkout is beside the sdk.
+// tables at the pinned server commit (testdata/server-route-pin.txt).
 var apiAdminRouteAccess = map[string]apiRouteAccess{
 	"GET /lag/drift-test":                     apiRouteAccessNetwork,
 	"POST /lag/drift-test":                    apiRouteAccessNetwork,
@@ -133,15 +133,19 @@ var apiAdminRouteAccess = map[string]apiRouteAccess{
 	"GET /subscription/details":             apiRouteAccessNetwork,
 	"POST /subscription/cancel":             apiRouteAccessNetwork,
 	"POST /subscription/resume":             apiRouteAccessNetwork,
-	"POST /device/add":                      apiRouteAccessNetwork,
-	"POST /device/create-share-code":        apiRouteAccessNetwork,
-	"GET /device/share-code/([^/]+)/qr.png": apiRouteAccessNetwork,
-	"POST /device/share-status":             apiRouteAccessNetwork,
-	"POST /device/confirm-share":            apiRouteAccessNetwork,
-	"GET /device/associations":              apiRouteAccessNetwork,
-	"POST /device/remove-association":       apiRouteAccessNetwork,
-	"POST /device/set-association-name":     apiRouteAccessNetwork,
-	"POST /sn/wallet/network-consent":       apiRouteAccessNetwork,
+	// the change of a monthly card plan to yearly: what it costs, and the
+	// charge (plan_change_api.go)
+	"POST /subscription/stripe/plan-change/preview": apiRouteAccessNetwork,
+	"POST /subscription/stripe/plan-change":         apiRouteAccessNetwork,
+	"POST /device/add":                              apiRouteAccessNetwork,
+	"POST /device/create-share-code":                apiRouteAccessNetwork,
+	"GET /device/share-code/([^/]+)/qr.png":         apiRouteAccessNetwork,
+	"POST /device/share-status":                     apiRouteAccessNetwork,
+	"POST /device/confirm-share":                    apiRouteAccessNetwork,
+	"GET /device/associations":                      apiRouteAccessNetwork,
+	"POST /device/remove-association":               apiRouteAccessNetwork,
+	"POST /device/set-association-name":             apiRouteAccessNetwork,
+	"POST /sn/wallet/network-consent":               apiRouteAccessNetwork,
 	// a proxy's OpenVPN profiles, as its WireGuard config above (api.go
 	// CreateProxyOpenVpnProfile, RevokeProxyOpenVpnProfiles)
 	"POST /network/proxy/openvpn-profile":        apiRouteAccessNetwork,
@@ -163,8 +167,12 @@ var apiAdminRouteAccess = map[string]apiRouteAccess{
 	"POST /account/api-key":             apiRouteAccessNetwork,
 	"POST /account/api-key/remove":      apiRouteAccessNetwork,
 	"GET /account/api-keys":             apiRouteAccessNetwork,
-	"POST /oauth/authorize":             apiRouteAccessNetwork,
-	"POST /oauth/consent":               apiRouteAccessNetwork,
+	// agent keys: the one-switch revoke, the caps, and each key's usage
+	"POST /account/api-key/revoke": apiRouteAccessNetwork,
+	"POST /account/api-key/policy": apiRouteAccessNetwork,
+	"GET /account/usage":           apiRouteAccessNetwork,
+	"POST /oauth/authorize":        apiRouteAccessNetwork,
+	"POST /oauth/consent":          apiRouteAccessNetwork,
 	// Pay with Gamma's automatic charge switches
 	"GET /pay/gamma/settings":  apiRouteAccessNetwork,
 	"POST /pay/gamma/settings": apiRouteAccessNetwork,

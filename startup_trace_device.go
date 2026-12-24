@@ -26,17 +26,31 @@ func (self *DeviceLocal) startupTraceDeviceSample(sample *startupTraceDeviceSamp
 	}
 	h1 := self.h1ConnectionStats.Snapshot()
 	sample.h1LiveCount = h1.WebSocketConnectionCount + h1.H1PlusConnectionCount
+	if backstop := self.transferMemory.memoryBackstop(); backstop != nil {
+		stats := backstop.Stats()
+		sample.backstopRefusedCount = stats.RefusedCount
+		sample.backstopWaitedCount = stats.WaitedCount
+	}
 	// the applied blocker update, set at construction and read atomically
 	blockerByteCount := int64(self.blockerUpdater.HeldByteCount())
+	rpcQueueByteCount, _, _ := self.rpcQueueMemory.stats()
+	// what is neither of the named ledgers below
+	otherByteCount := blockerByteCount + rpcQueueByteCount + self.trafficWindowByteCount.Load() +
+		self.memorySampler.byteCount() + int64(connect.GetPoolRetainedStats().TotalByteCount()+connect.UnownedApiMemoryByteCount()) +
+		self.extenderDirectoryByteCount()
 	if self.transferMemory != nil {
-		sample.rootByteCount = int64(self.transferMemory.root.UsedByteCount())
+		// each ledger's admitted and counted memory, as MemoryUsed sums a
+		// device with a transfer root
+		sample.rootByteCount = int64(self.transferMemory.root.HeldByteCount())
 		if dial := self.transferMemory.dialBudget(); dial != nil {
-			sample.dialByteCount = int64(dial.UsedByteCount())
+			sample.dialByteCount = int64(dial.HeldByteCount())
 		}
-		// as MemoryUsed sums a device with a transfer root
-		sample.ledgerByteCount = sample.dnsByteCount + blockerByteCount + sample.rootByteCount + sample.dialByteCount + sample.carrierByteCount
+		if flows := self.transferMemory.flowBudget(); flows != nil {
+			sample.flowsByteCount = int64(flows.HeldByteCount())
+		}
+		sample.ledgerByteCount = sample.dnsByteCount + otherByteCount + sample.rootByteCount + sample.dialByteCount + sample.flowsByteCount + sample.carrierByteCount
 	} else {
-		sample.ledgerByteCount = sample.dnsByteCount + blockerByteCount + sample.carrierByteCount
+		sample.ledgerByteCount = sample.dnsByteCount + otherByteCount + sample.carrierByteCount
 	}
 
 	route := self.sendRoute.Load()

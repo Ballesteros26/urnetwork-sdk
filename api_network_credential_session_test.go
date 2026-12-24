@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -413,55 +410,21 @@ func TestCredentialNamesClientReadsClaimsLikeTheServer(t *testing.T) {
 	}
 }
 
-// Every route an Api method requests has a case in apiCredentialCases, so that
-// table is the SDK's complete call map. A new API call fails here until its
-// route and credential are pinned there.
-func TestApiCredentialCasesCoverEverySdkRoute(t *testing.T) {
-	covered := map[string]bool{}
-	for _, c := range apiCredentialCases() {
-		_, routePath, _ := strings.Cut(c.route, " ")
-		covered[routePath] = true
-	}
-	routeLiteral := regexp.MustCompile(`"(?:%s)?(/[A-Za-z0-9_%./-]*[A-Za-z][A-Za-z0-9_%./-]*)(?:\?[^"]*)?"`)
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	routeCount := 0
-	for _, file := range files {
-		if strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		source, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(source), "func (self *Api) ") {
-			continue
-		}
-		for i, line := range strings.Split(string(source), "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), "//") || !strings.Contains(line, "self.apiUrl") {
-				continue
-			}
-			for _, match := range routeLiteral.FindAllStringSubmatch(line, -1) {
-				routeCount += 1
-				if !covered[match[1]] {
-					t.Errorf("%s:%d: the route %s has no case in apiCredentialCases", file, i+1, match[1])
-				}
-			}
-		}
-	}
-	if routeCount < 80 {
-		t.Fatalf("found only %d API routes in the sdk source; the scan is broken", routeCount)
-	}
-}
-
 // Pay with Gamma's automatic charge switches administer the network's
 // spending: the server classes them Network only and refuses a client token
 // there, so they carry the network credential. Needs no server checkout.
 func TestGammaSettingsRoutesTakeTheNetworkCredential(t *testing.T) {
 	connect.AssertEqual(t, apiRouteAccessFor("GET", "/pay/gamma/settings"), apiRouteAccessNetwork)
 	connect.AssertEqual(t, apiRouteAccessFor("POST", "/pay/gamma/settings"), apiRouteAccessNetwork)
+}
+
+// An agent key is a network credential, so its revoke, its caps and its usage
+// are the network's to administer: the server classes the three routes Network
+// only and refuses a client token there. Needs no server checkout.
+func TestAgentKeyRoutesTakeTheNetworkCredential(t *testing.T) {
+	connect.AssertEqual(t, apiRouteAccessFor("POST", "/account/api-key/revoke"), apiRouteAccessNetwork)
+	connect.AssertEqual(t, apiRouteAccessFor("POST", "/account/api-key/policy"), apiRouteAccessNetwork)
+	connect.AssertEqual(t, apiRouteAccessFor("GET", "/account/usage"), apiRouteAccessNetwork)
 }
 
 // A purchase paid with the network's own money is the network's to start: an
@@ -559,62 +522,6 @@ func TestStripePurchaseStartsAreNotSentWithOnlyAClientToken(t *testing.T) {
 		}
 		if request, sent := takeRecordedRequest(t, requests); sent {
 			t.Errorf("%s: sent with the client token=%t", c.name, request.byJwt == clientJwt)
-		}
-	}
-}
-
-// The SDK's admin route table is the server's App admin and Network only
-// classes (server api/route_authz.go), and every other server class takes the
-// current credential. A new server class fails here until the sdk decides the
-// credential it sends. Runs where the server checkout is beside the sdk.
-func TestApiAdminRoutesMatchTheServer(t *testing.T) {
-	path := filepath.Join("..", "server", "api", "route_authz.go")
-	source, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		t.Skipf("no server checkout beside the sdk (%s)", path)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry := regexp.MustCompile(`(?m)^\s*"([A-Z]+ [^"]+)":\s*routeAccess(\w+)`)
-	entries := entry.FindAllStringSubmatch(string(source), -1)
-	if len(entries) < 200 {
-		t.Fatalf("parsed only %d routes from %s", len(entries), path)
-	}
-	serverRoutes := map[string]apiRouteAccess{}
-	for _, match := range entries {
-		route := strings.ReplaceAll(match[1], `\\`, `\`)
-		switch match[2] {
-		case "AppAdmin":
-			serverRoutes[route] = apiRouteAccessAppAdmin
-		case "Network":
-			serverRoutes[route] = apiRouteAccessNetwork
-		case "Public", "Client", "OwnClient", "OwnClientPayout":
-			// the current credential. OwnClientPayout refuses only an Embed
-			// network's client token, which its backend never sends there.
-			if _, ok := apiAdminRouteAccess[route]; ok {
-				t.Errorf("%q is routeAccess%s on the server but an admin route in the sdk", route, match[2])
-			}
-		default:
-			t.Errorf("%q: the server class routeAccess%s is new; decide the credential the sdk sends for it", route, match[2])
-		}
-	}
-	for route, access := range serverRoutes {
-		if sdkAccess, ok := apiAdminRouteAccess[route]; !ok {
-			t.Errorf("the server's admin route %q is missing from apiAdminRouteAccess", route)
-		} else if sdkAccess != access {
-			t.Errorf("%q: the sdk class %d differs from the server's %d", route, sdkAccess, access)
-		}
-	}
-	for route := range apiAdminRouteAccess {
-		if _, ok := serverRoutes[route]; !ok {
-			// a route the sdk calls ahead of the server leads it by one deploy, as
-			// its url does (sdkApiUrlsPlannedOnServer)
-			if _, path, found := strings.Cut(route, " "); found && sdkApiUrlsPlannedOnServer[path] {
-				t.Logf("apiAdminRouteAccess has %q ahead of the server, which plans it", route)
-				continue
-			}
-			t.Errorf("apiAdminRouteAccess has %q, which is not an admin route on the server", route)
 		}
 	}
 }

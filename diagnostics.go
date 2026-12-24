@@ -1,7 +1,6 @@
 package sdk
 
 import (
-	"archive/zip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -180,7 +179,8 @@ func appendLogFilesIn(inventory *LogFileInfoList, dir string, source string) err
 
 // ExportOptions selects what an exported bundle contains.
 type ExportOptions struct {
-	// Redact maps ip addresses and uuid-shaped ids to per-export tokens.
+	// Redact maps ip addresses, uuid-shaped ids, and sign-in tokens, codes and
+	// other secrets to per-export tokens.
 	Redact bool
 	// IncludeManifest writes manifest.json. The manifest body is supplied by
 	// the platform via SetManifestJson, because on ios the device-side state
@@ -323,6 +323,13 @@ func ExportDiagnosticBundle(destPath string, opts *ExportOptions) (*ExportResult
 		}
 		transform = redactor.redactLine
 	}
+	// transform for the lines of one log
+	newLogTransform := func() func(string) string {
+		if transform == nil {
+			return nil
+		}
+		return redactor.linesOf(transform)
+	}
 
 	FlushGlog()
 
@@ -341,7 +348,9 @@ func ExportDiagnosticBundle(destPath string, opts *ExportOptions) (*ExportResult
 	}
 	defer zipFile.Close()
 
-	zipWriter := zip.NewWriter(zipFile)
+	// one deflate writer for the bundle's entries, gone with it
+	// (log_upload_memory.go)
+	zipWriter := newSharedDeflateZipWriter(zipFile)
 
 	// os.Create has already truncated or created destPath, so from here on a
 	// returned error must not leave a half-written zip behind for the platform
@@ -390,11 +399,14 @@ func ExportDiagnosticBundle(destPath string, opts *ExportOptions) (*ExportResult
 		// a file of log_special_files.go goes as its carried section, and
 		// masked when it is masked, whether or not the export is redacted
 		var entryReader io.Reader = f
-		entryTransform := transform
+		entryTransform := newLogTransform()
 		if specialFile, special := logSpecialFileOf(info.Name); special {
-			section, sectionErr := logSpecialFileSection(f, fi.Size(), specialFile.carriedByteCount(fi.Size()))
+			section, sectionErr := logSpecialFileSection(f, fi.Size(), specialFile.carriedByteCount(fi.Size()), redactor)
 			if sectionErr == nil && specialFile.Masked && redactor == nil {
-				redactor, sectionErr = newLogRedactor()
+				// the raw export's: it masks what it always has, and no secret
+				settings := defaultLogRedactorSettings()
+				settings.MaskSecrets = false
+				redactor, sectionErr = newLogRedactorWithSettings(settings)
 			}
 			if sectionErr != nil {
 				f.Close()
@@ -404,7 +416,7 @@ func ExportDiagnosticBundle(destPath string, opts *ExportOptions) (*ExportResult
 			}
 			entryReader = section
 			if specialFile.Masked {
-				entryTransform = redactor.maskLogLine
+				entryTransform = redactor.linesOf(redactor.maskLogLine)
 			}
 		}
 		err = zipWriteLogFileEntry(zipWriter, "logs/"+info.Source+"/"+info.Name, entryReader, fi, entryTransform)
@@ -450,7 +462,7 @@ func ExportDiagnosticBundle(destPath string, opts *ExportOptions) (*ExportResult
 				return fail(err)
 			}
 		}
-		if err := zipWriteEntry(zipWriter, "manifest.json", strings.NewReader(manifestJson), nil, transform); err != nil {
+		if err := zipWriteEntry(zipWriter, "manifest.json", strings.NewReader(manifestJson), nil, newLogTransform()); err != nil {
 			return fail(err)
 		}
 	}
@@ -462,7 +474,7 @@ func ExportDiagnosticBundle(destPath string, opts *ExportOptions) (*ExportResult
 				"platform/"+opts.platformNames.Get(i),
 				strings.NewReader(opts.platformLogs.Get(i)),
 				nil,
-				transform,
+				newLogTransform(),
 			)
 			if err != nil {
 				return fail(err)
@@ -479,7 +491,7 @@ func ExportDiagnosticBundle(destPath string, opts *ExportOptions) (*ExportResult
 	// asserting that uuid-shaped ids are replaced. Platform-supplied
 	// MissingSourceReason text lands here too and is equally unfiltered at
 	// source.
-	if err := zipWriteEntry(zipWriter, "README.txt", strings.NewReader(exportReadme(opts, result)), nil, transform); err != nil {
+	if err := zipWriteEntry(zipWriter, "README.txt", strings.NewReader(exportReadme(opts, result)), nil, newLogTransform()); err != nil {
 		return fail(err)
 	}
 
@@ -506,7 +518,9 @@ func exportReadme(opts *ExportOptions, result *ExportResult) string {
 		b.WriteString("an address prints. One address reads as one token throughout this\n")
 		b.WriteString("bundle whichever form each line wrote it in, and differently in any\n")
 		b.WriteString("other bundle. The mapping is not reversible and the salt is not\n")
-		b.WriteString("included. One exception: the unspecified address, the all-zero\n")
+		b.WriteString("included. Sign-in tokens and codes, wallet signatures and other secrets\n")
+		b.WriteString("are replaced too, where the logs write them under their names.\n")
+		b.WriteString("One exception: the unspecified address, the all-zero\n")
 		b.WriteString("placeholder a log writes where it has no address to report, is left\n")
 		b.WriteString("as written. It names no host, and masking it would hide the\n")
 		b.WriteString("difference between no address and one.\n\n")

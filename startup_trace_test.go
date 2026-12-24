@@ -548,7 +548,14 @@ func TestMemoryReportWritesAtTheQuickDeathWindow(t *testing.T) {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		if content, err := os.ReadFile(filepath.Join(dir, memoryReportFileName)); err == nil && strings.Contains(string(content), `"event":"startup-survived"`) {
-			report, _ := memoryReportTestRead(t, dir)
+			// the write puts the summary down after the report, with its lock
+			// held until both are there
+			report := func() *memoryReport {
+				reporter.writeLock.Lock()
+				defer reporter.writeLock.Unlock()
+				report, _ := memoryReportTestRead(t, dir)
+				return report
+			}()
 			if age := time.Duration(report.UnixMillis-report.Process.StartUnixMillis) * time.Millisecond; age < settings.QuickDeathWindow {
 				t.Fatalf("the report at the window is %s old, want at least %s", age, settings.QuickDeathWindow)
 			}
@@ -671,23 +678,25 @@ func TestStartupTraceLinesSurviveTheUploadMask(t *testing.T) {
 		gcCycleCount:        12,
 		physByteCount:       47 * startupTraceTestMib,
 		device: startupTraceDeviceSample{
-			known:               true,
-			ledgerByteCount:     9 * startupTraceTestMib,
-			dnsByteCount:        512 * 1024,
-			rootByteCount:       7 * startupTraceTestMib,
-			dialByteCount:       768 * 1024,
-			carrierByteCount:    300 * 1024,
-			carrierCount:        6,
-			h1LiveCount:         2,
-			h1PendingCount:      1,
-			exitCount:           4,
-			flowCount:           212,
-			flowOpenedCount:     301,
-			dnsQuestionCount:    32,
-			dnsDohCount:         12,
-			appRpcCount:         1,
-			appRpcAcceptedCount: 3,
-			brake:               "engaged",
+			known:                true,
+			ledgerByteCount:      9 * startupTraceTestMib,
+			dnsByteCount:         512 * 1024,
+			rootByteCount:        7 * startupTraceTestMib,
+			dialByteCount:        768 * 1024,
+			carrierByteCount:     300 * 1024,
+			carrierCount:         6,
+			h1LiveCount:          2,
+			h1PendingCount:       1,
+			exitCount:            4,
+			flowCount:            212,
+			flowOpenedCount:      301,
+			dnsQuestionCount:     32,
+			dnsDohCount:          12,
+			appRpcCount:          1,
+			appRpcAcceptedCount:  3,
+			brake:                "engaged",
+			backstopRefusedCount: 1400,
+			backstopWaitedCount:  7,
 		},
 	}
 	lines := []string{

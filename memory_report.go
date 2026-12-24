@@ -49,7 +49,8 @@ package sdk
 // it masks every file.
 //
 // Bounded: the timeline, the brake transitions and the event names are rings
-// sized by the settings and allocated once, and a full report is tens of KiB.
+// sized by the settings and allocated once, and a full report is tens of KiB,
+// which a write streams to its file through a buffer of 4 KiB.
 // The session's device is held weakly, so a closed device is never kept.
 // A footprint sample, 4 times a second, costs a few atomic operations, and a
 // lock only on a new peak.
@@ -62,6 +63,8 @@ package sdk
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -312,6 +315,11 @@ type memoryReportLedger struct {
 	TotalByteCount                   int64 `json:"total_bytes"`
 	DnsByteCount                     int64 `json:"dns_bytes"`
 	BlockerByteCount                 int64 `json:"blocker_bytes"`
+	RpcQueueBudgetByteCount          int64 `json:"rpc_queue_budget_bytes"`
+	RpcQueueUsedByteCount            int64 `json:"rpc_queue_used_bytes"`
+	RpcQueuePeakByteCount            int64 `json:"rpc_queue_peak_bytes"`
+	TrafficWindowByteCount           int64 `json:"traffic_window_bytes"`
+	MemorySamplerByteCount           int64 `json:"memory_sampler_bytes"`
 	TransferRootBudgetByteCount      int64 `json:"transfer_root_budget_bytes"`
 	TransferRootUsedByteCount        int64 `json:"transfer_root_used_bytes"`
 	DialLedgerBudgetByteCount        int64 `json:"dial_ledger_budget_bytes"`
@@ -319,6 +327,21 @@ type memoryReportLedger struct {
 	PlatformTransportBudgetByteCount int64 `json:"carrier_budget_bytes"`
 	PlatformTransportUsedByteCount   int64 `json:"carrier_used_bytes"`
 	PlatformTransportUsedCount       int   `json:"carriers"`
+	// what the process's pools hold free, and how often this device's memory
+	// backstop emptied them (connect pool_retained.go)
+	MessagePoolRetainedByteCount     int64 `json:"message_pool_free_bytes"`
+	SendItemPoolRetainedByteCount    int64 `json:"send_item_pool_free_bytes"`
+	DecodedPackPoolRetainedByteCount int64 `json:"decoded_pack_pool_free_bytes"`
+	QuicFreeListRetainedByteCount    int64 `json:"quic_free_list_bytes"`
+	// what API requests in flight hold between two devices' ledgers
+	UnownedApiByteCount int64 `json:"unowned_api_bytes"`
+	PoolTrimCount       int64 `json:"pool_trims"`
+	// and how often the process's brakes emptied them, at the Go soft limit
+	// and at the headroom cap's floor (memory_brake_pool_trim.go)
+	SoftLimitPoolTrimCount     int64 `json:"soft_limit_pool_trims"`
+	HeadroomFloorPoolTrimCount int64 `json:"headroom_floor_pool_trims"`
+	// what the space's extender directory holds
+	ExtenderDirectoryByteCount int64 `json:"extender_directory_bytes"`
 }
 
 // The brake: the session's device's state and thresholds, and this process's
@@ -453,7 +476,7 @@ func (self *DeviceLocal) memoryReportView() memoryReportDeviceView {
 			DeviceTargetByteCount:     settings.MemoryTargetByteCount,
 			RuntimeReserveByteCount:   settings.RuntimeReserveByteCount,
 			RuntimeSoftLimitByteCount: settings.RuntimeSoftLimitByteCount,
-			DialLedgerByteCount:       settings.DialMemoryByteCount,
+			DialLedgerByteCount:       int64(deviceConnectLedgerByteCount(settings)),
 			SendSequenceByteCount:     settings.SendSequenceMemoryByteCount,
 		}
 	}
@@ -467,6 +490,11 @@ func (self *DeviceLocal) memoryReportView() memoryReportDeviceView {
 		TotalByteCount:                   usage.TotalByteCount,
 		DnsByteCount:                     usage.DnsByteCount,
 		BlockerByteCount:                 usage.BlockerByteCount,
+		RpcQueueBudgetByteCount:          usage.RpcQueueBudgetByteCount,
+		RpcQueueUsedByteCount:            usage.RpcQueueUsedByteCount,
+		RpcQueuePeakByteCount:            usage.RpcQueuePeakByteCount,
+		TrafficWindowByteCount:           usage.TrafficWindowByteCount,
+		MemorySamplerByteCount:           usage.MemorySamplerByteCount,
 		TransferRootBudgetByteCount:      usage.TransferRootBudgetByteCount,
 		TransferRootUsedByteCount:        usage.TransferRootUsedByteCount,
 		DialLedgerBudgetByteCount:        usage.DialLedgerBudgetByteCount,
@@ -474,6 +502,15 @@ func (self *DeviceLocal) memoryReportView() memoryReportDeviceView {
 		PlatformTransportBudgetByteCount: usage.PlatformTransportBudgetByteCount,
 		PlatformTransportUsedByteCount:   usage.PlatformTransportUsedByteCount,
 		PlatformTransportUsedCount:       usage.PlatformTransportUsedCount,
+		MessagePoolRetainedByteCount:     usage.MessagePoolRetainedByteCount,
+		SendItemPoolRetainedByteCount:    usage.SendItemPoolRetainedByteCount,
+		DecodedPackPoolRetainedByteCount: usage.DecodedPackPoolRetainedByteCount,
+		QuicFreeListRetainedByteCount:    usage.QuicFreeListRetainedByteCount,
+		UnownedApiByteCount:              usage.UnownedApiByteCount,
+		ExtenderDirectoryByteCount:       usage.ExtenderDirectoryByteCount,
+		PoolTrimCount:                    self.transferMemory.memoryBackstop().Stats().PoolTrimCount,
+		SoftLimitPoolTrimCount:           memoryBrakeSoftLimitPoolTrim.trimCount.Load(),
+		HeadroomFloorPoolTrimCount:       memoryBrakeHeadroomFloorPoolTrim.trimCount.Load(),
 	}
 
 	if multi, ok := remoteUserNatClient.(*connect.RemoteUserNatMultiClient); ok {
@@ -525,6 +562,9 @@ type extensionMemoryReporter struct {
 
 	writeLock  sync.Mutex
 	writeCount int64
+	// the report's json encoder, made at its first use and kept with its
+	// buffer, at most 4 KiB beside the longest value it wrote (write)
+	encoder *jsontext.Encoder
 
 	stateLock       sync.Mutex
 	processSequence int64
@@ -610,18 +650,36 @@ func (self *extensionMemoryReporter) takePrevious() *memoryReportPrevious {
 
 // The report at path, the last one a process wrote, as the next process sees
 // it; false when there is none. quickDeathWindow is
-// memoryReportSettings.QuickDeathWindow.
+// memoryReportSettings.QuickDeathWindow. The read runs at the process's
+// start, its tightest moment, so it costs about the file's size: one buffer of
+// that size, and only the fields used here decoded, not the timeline and the
+// brake's events that are most of a full report.
 func readMemoryReportPrevious(path string, maxByteCount int64, quickDeathWindow time.Duration) (*memoryReportPrevious, bool) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, false
 	}
 	defer file.Close()
-	content, err := io.ReadAll(io.LimitReader(file, max(0, maxByteCount)))
+	info, err := file.Stat()
 	if err != nil {
 		return &memoryReportPrevious{}, true
 	}
-	var report memoryReport
+	content := make([]byte, max(0, min(info.Size(), maxByteCount)))
+	if _, err := io.ReadFull(file, content); err != nil {
+		return &memoryReportPrevious{}, true
+	}
+	var report struct {
+		Event      string                `json:"event"`
+		UnixMillis int64                 `json:"unix_millis"`
+		Process    memoryReportProcess   `json:"process"`
+		Build      memoryReportBuild     `json:"build"`
+		Host       memoryReportHost      `json:"host"`
+		Footprint  memoryReportFootprint `json:"footprint"`
+		Brake      struct {
+			EngageCount  int64 `json:"engage_count"`
+			ReleaseCount int64 `json:"release_count"`
+		} `json:"brake"`
+	}
 	if err := json.Unmarshal(content, &report); err != nil || report.Process.Sequence <= 0 {
 		return &memoryReportPrevious{}, true
 	}
@@ -1003,41 +1061,101 @@ func (self *extensionMemoryReporter) report(event string, closePoint bool) *memo
 	return report
 }
 
-// The report now as JSON, neither written nor closing a timeline point.
+// The report now as JSON, neither written nor closing a timeline point: one
+// string of the json's size, made through the reporter's encoder
+// (memoryJsonString).
 func (self *extensionMemoryReporter) reportJson(event string) string {
-	encoded, err := json.Marshal(self.report(event, false))
+	self.writeLock.Lock()
+	defer self.writeLock.Unlock()
+	encoded, err := memoryJsonString(self.jsonEncoder(), self.report(event, false))
 	if err != nil {
 		return "{}"
 	}
-	return string(encoded)
+	return encoded
+}
+
+// The reporter's json encoder, made at its first use and kept with its
+// buffer. Call with writeLock.
+func (self *extensionMemoryReporter) jsonEncoder() *jsontext.Encoder {
+	if self.encoder == nil {
+		self.encoder = jsontext.NewEncoder(io.Discard, json.DefaultOptionsV1())
+	}
+	return self.encoder
+}
+
+// v as json.Marshal encodes it, in one string allocated at the json's size:
+// v goes through encoder twice, once to count the json's bytes and once into
+// the string. json.Marshal builds the json in encoding/json's pooled buffer,
+// which two collections empty, so on a phone it grew a new buffer to the
+// json's size, five times that size in all, then copied the json out of it,
+// and the string was a third copy. encoder is left writing to io.Discard.
+func memoryJsonString(encoder *jsontext.Encoder, v any) (string, error) {
+	defer encoder.Reset(io.Discard)
+	var byteCount memoryJsonByteCount
+	encoder.Reset(&byteCount, json.DefaultOptionsV1())
+	if err := jsonv2.MarshalEncode(encoder, v); err != nil {
+		return "", err
+	}
+	var builder strings.Builder
+	builder.Grow(int(byteCount))
+	encoder.Reset(&builder, json.DefaultOptionsV1())
+	if err := jsonv2.MarshalEncode(encoder, v); err != nil {
+		return "", err
+	}
+	// the streaming encoder ends the value with a newline; json.Marshal
+	// does not
+	return strings.TrimSuffix(builder.String(), "\n"), nil
+}
+
+// Counts the bytes written to it (memoryJsonString).
+type memoryJsonByteCount int
+
+func (self *memoryJsonByteCount) Write(b []byte) (int, error) {
+	*self += memoryJsonByteCount(len(b))
+	return len(b), nil
 }
 
 // Writes the report and its summary for event, each through a new file
 // renamed over the last. A failure leaves the last files and logs a line.
+//
+// The json streams into the file through the reporter's own encoder, whose
+// buffer stops growing at 4 KiB and is kept from one write to the next, so a
+// write costs the same whatever encoding/json's pools hold. json.Encoder and
+// json.Marshal build the whole json in one pooled buffer first, and two
+// collections empty the pool: on a phone, whose collector runs many times
+// between two writes, each write grew a new buffer to the json's size, five
+// times its size in all (114 KB for 23 KB of json). A pooled streaming
+// encoder still grows its buffer from nothing after a collection, 8 KB.
 func (self *extensionMemoryReporter) write(event string, closePoint bool) {
 	self.writeLock.Lock()
 	defer self.writeLock.Unlock()
 	report := self.report(event, closePoint)
 	self.writeCount += 1
 	report.WriteCount = self.writeCount
-	encoded, err := json.Marshal(report)
+	encoder := self.jsonEncoder()
+	err := writeMemoryReportFile(filepath.Join(self.dir, memoryReportFileName), func(file *os.File) error {
+		// v1's encoding, ended with a newline as json.Encoder ends a value,
+		// which keeps the file's last line in the upload
+		encoder.Reset(file, json.DefaultOptionsV1())
+		// the encoder keeps no file between writes
+		defer encoder.Reset(io.Discard)
+		return jsonv2.MarshalEncode(encoder, report)
+	})
 	if err == nil {
-		err = writeMemoryReportFile(filepath.Join(self.dir, memoryReportFileName), append(encoded, '\n'))
-	}
-	if err == nil {
-		err = writeMemoryReportFile(
-			filepath.Join(self.dir, memoryReportSummaryFileName),
-			[]byte(report.summary(self.settings)),
-		)
+		err = writeMemoryReportFile(filepath.Join(self.dir, memoryReportSummaryFileName), func(file *os.File) error {
+			_, err := file.WriteString(report.summary(self.settings))
+			return err
+		})
 	}
 	if err != nil {
 		self.log.Infof("[memory]report %s not written: %s\n", report.Event, memoryReportErrorText(err))
 	}
 }
 
-// Writes content to path through a new file beside it, renamed over it. The
-// new file's name starts with a dot, so no upload or inventory reads it.
-func writeMemoryReportFile(path string, content []byte) error {
+// Writes path through a new file beside it, which write fills, renamed over
+// it. The new file's name starts with a dot, so no upload or inventory reads
+// it.
+func writeMemoryReportFile(path string, write func(file *os.File) error) error {
 	tempPath := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp")
 	// a leftover of an earlier write, or anything else of that name, goes
 	// first: the file written is always a new one, never one reached through
@@ -1047,7 +1165,7 @@ func writeMemoryReportFile(path string, content []byte) error {
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(content)
+	err = write(file)
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}

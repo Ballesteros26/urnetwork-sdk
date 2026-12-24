@@ -538,6 +538,10 @@ type memoryBrake struct {
 	// the device sets processMemoryLimitOwned. Nil: never, as in a process of
 	// many devices.
 	processMemoryLimitOwned func(softLimitByteCount ByteCount) bool
+	// the device's measured memory backstop, read with the process's memory,
+	// so it sees a crossing of its line between two admissions of new work;
+	// nil for none
+	backstop *connect.MemoryBackstop
 	// test only: called on the brake's goroutine after each sample is applied
 	testingSampled func(sample memoryBrakeSample, rootTotalByteCount ByteCount)
 	// runtime/metrics storage for readProcessMemory, the brake goroutine's
@@ -552,6 +556,10 @@ type memoryBrake struct {
 	// changed
 	headroomByteCount  ByteCount
 	headroomChangeTime time.Time
+	// whether this brake is over each edge that empties the process's pools
+	// (memory_brake_pool_trim.go)
+	softLimitPoolTrimOver     bool
+	headroomFloorPoolTrimOver bool
 
 	state       atomic.Uint32
 	engageCount atomic.Int64
@@ -675,11 +683,17 @@ func (self *memoryBrake) capsAfterStartup(softLimitByteCount ByteCount) bool {
 // Samples and decides until ctx ends, or until the startup window has ended
 // and nothing is left to watch: no steady brake, no soft limit of the
 // device's own for the headroom cap, the brake released and the root's cap
-// lifted.
+// lifted. The wait between samples reuses one timer: a time.After per sample,
+// four a second for the device's life, allocated a timer and its channel each
+// time, about 260 bytes nothing charged
+// (TestMemoryBoundScratchDeviceMemoryBrakeSampleIos).
 func (self *memoryBrake) run(ctx context.Context) {
+	defer self.leavePoolTrimEdges()
 	if self.settings.startupEnabled() || self.settings.headroomEnabled() {
 		_, self.softLimitByteCount = self.processMemory()
 	}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		now := time.Now()
 		interval := self.settings.SampleInterval
@@ -700,10 +714,11 @@ func (self *memoryBrake) run(ctx context.Context) {
 		default:
 			return
 		}
+		timer.Reset(interval)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(interval):
+		case <-timer.C:
 			self.step(time.Now())
 		}
 	}
@@ -718,7 +733,9 @@ func (self *memoryBrake) step(now time.Time) {
 		// to release: a brake with no steady lines releases on any sample read
 		sample.goTotalByteCount, sample.softLimitByteCount = self.processMemory()
 		self.softLimitByteCount = sample.softLimitByteCount
+		self.backstop.Over()
 	}
+	self.applySoftLimitPoolTrim(sample)
 	startup := self.inStartup(now, sample.softLimitByteCount)
 	sample.footprintByteCount = self.sample()
 	if startup && sample.footprintByteCount < 0 {
@@ -759,6 +776,7 @@ func (self *memoryBrake) apply(now time.Time, sample memoryBrakeSample, startup 
 	}
 	transition := self.core.observeSample(now, sample, lines)
 	windowEnded := self.applyHeadroom(now, sample, startup)
+	self.applyHeadroomFloorPoolTrim()
 	if transition != memoryBrakeNoTransition {
 		self.state.Store(uint32(self.core.state))
 	}

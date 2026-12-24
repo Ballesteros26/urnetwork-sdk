@@ -20,9 +20,11 @@ package sdk
 //
 // The rpc serves a session's calls one at a time on one goroutine
 // (DeviceLocalRpc.run), so a burst of calls is held in the session's mux
-// queue, at most MuxReceiveBufferSize frames and MuxMaxQueuedBytes, not in
-// goroutines. Nothing an rpc call or a session allocates is charged to a
-// ledger.
+// queue, at most MuxReceiveBufferSize frames and the device's
+// MuxDeviceMaxQueuedBytes, not in goroutines. The queues are counted in the
+// device's memory (device_rpc_queue_memory.go); what a call, a notification and
+// a session allocate beside them is held to ceilings
+// (judgeScratchDeviceCeiling).
 
 import (
 	"bufio"
@@ -357,6 +359,7 @@ func scratchDeviceStartRpcApp(t *testing.T, device *DeviceLocal) *scratchDeviceR
 	if err := device.SetRpcServer(keyMaterial.GetServerPem(), keyMaterial.GetClientCertPem(), hostPort); err != nil {
 		t.Fatal(err)
 	}
+	scratchDeviceWaitRpcListening(t, device)
 	configJson, err := json.Marshal(&scratchDeviceRpcAppConfig{
 		HostPort:      hostPort,
 		ClientPem:     keyMaterial.GetClientPem(),
@@ -422,6 +425,36 @@ func scratchDeviceStartRpcApp(t *testing.T, device *DeviceLocal) *scratchDeviceR
 	return app
 }
 
+// Waits until the device's rpc listener holds its port. SetRpcServer returns
+// before the listener binds: the rpc manager's goroutine binds it at its
+// first accept. The app dials once, as soon as it starts, so a bind that came
+// after it was refused. The wait reads the listener's own state, before the
+// app starts and before anything is measured; its timeout only names a
+// listener that never binds.
+func scratchDeviceWaitRpcListening(t *testing.T, device *DeviceLocal) {
+	t.Helper()
+	var listener *WebsocketDeviceRpcListener
+	device.stateLock.Lock()
+	if device.deviceLocalRpcManager != nil {
+		listener, _ = device.deviceLocalRpcManager.listener.(*WebsocketDeviceRpcListener)
+	}
+	device.stateLock.Unlock()
+	if listener == nil {
+		t.Fatal("the device has no websocket rpc listener")
+	}
+	listening := func() bool {
+		listener.stateLock.Lock()
+		defer listener.stateLock.Unlock()
+		return listener.started
+	}
+	for deadline := time.Now().Add(30 * time.Second); !listening(); {
+		if deadline.Before(time.Now()) {
+			t.Fatal("the device's rpc listener did not bind in 30s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // Sends a command and waits for its answer, which must match want. The wait
 // is the barrier; its timeout only names a stuck app.
 func (self *scratchDeviceRpcApp) do(command string, want string) string {
@@ -461,7 +494,18 @@ func (self *scratchDeviceRpcApp) awaitSkipping(want string, skip string) string 
 
 // The tunnel's process for an rpc test: the iOS 32/32 device, connected to the
 // best available location as a tunnel start restores it, its rpc listener, and
-// the app with its session dialed.
+// the app with its session dialed and answered once.
+//
+// The answer, as the app's remote's first sync gets one, is the session's first
+// write in the tunnel, before anything is measured. A session's writer takes
+// its 16 KiB scratch at its first write (connect's FramedMessageConn), and one
+// that has written nothing takes it at its first keepalive, KeepAliveTimeout
+// (5 s) after it was accepted. Reading the heap profile at every allocation
+// takes seconds, so without the answer where that keepalive fell, and whose
+// cost its scratch was counted in, followed how fast the host ran: on a loaded
+// host it fell inside the session TestMemoryBoundScratchDeviceRpcSessionsIos
+// opens, 16,384 bytes more than that session costs and past both of its
+// ceilings, with the very code they were measured on.
 func scratchDeviceRpcTunnel(t *testing.T) (*DeviceLocal, *scratchDeviceRpcApp) {
 	t.Helper()
 	scratchDeviceProfileEveryAllocation()
@@ -472,54 +516,80 @@ func scratchDeviceRpcTunnel(t *testing.T) (*DeviceLocal, *scratchDeviceRpcApp) {
 	device.SetConnectLocation(&ConnectLocation{ConnectLocationId: &ConnectLocationId{BestAvailable: true}})
 	app := scratchDeviceStartRpcApp(t, device)
 	app.do("dial", "^dialed$")
+	app.do("calls GetTunnelStarted 1", "^called 0 errors$")
 	return device, app
 }
 
-// The tunnel's rpc allocations while run runs, per count, with the sites.
-func scratchDeviceRpcMeasure(count int, run func()) (float64, float64, []*scratchDeviceAllocSite) {
+// The tunnel's rpc allocations while run runs, per count, with the sites, and
+// the bytes of the pool arrays left out of them.
+//
+// A collection empties every sync.Pool, and a pool's next use makes its
+// per-processor array again (sync.(*Pool).pinSlow), such as the tls record
+// buffers' and gob encoder buffers' pools on the rpc's path. That is the
+// collection's cost, not a call's, and how many collections fall in the
+// window follows the host's speed, not the calls: the tunnel's test process
+// runs over the 32 MiB it sets as its limit (28 to 40 MiB live), so it
+// collects back to back, 3 to 11 times in a window of 200 status calls that
+// passed on a loaded host. Counted, the arrays were 712 to 1,800 bytes of a
+// window that passed and 3,160 to 3,816 of one that failed, GetTunnelStarted
+// at 169 to 173 bytes a call against its ceiling of 166. Without them it
+// cost 149 to 154, what its ceiling was measured at (151), so the arrays are
+// left out and the ceilings stay as they were. A pool's other allocations
+// stay counted: its New, and the buffers a call takes again after a
+// collection. What this does not see is the array of a pool made new for
+// every call.
+func scratchDeviceRpcMeasure(count int, run func()) (byteCount float64, objectCount float64, sites []*scratchDeviceAllocSite, poolArrayByteCount int64) {
 	before := scratchDeviceReadAllocProfile()
 	run()
 	after := scratchDeviceReadAllocProfile()
-	sites := scratchDeviceSitesThrough(scratchDeviceWithoutHelpers(after.since(before)), scratchDeviceRpcServerFunctions...)
+	for _, site := range scratchDeviceSitesThrough(scratchDeviceWithoutHelpers(after.since(before)), scratchDeviceRpcServerFunctions...) {
+		if scratchDeviceStackHas(site.functions, "sync.(*Pool).pinSlow") {
+			poolArrayByteCount += site.allocBytes
+		} else {
+			sites = append(sites, site)
+		}
+	}
 	allocBytes, allocObjects, _ := scratchDeviceSitesSum(sites)
-	return float64(allocBytes) / float64(count), float64(allocObjects) / float64(count), sites
+	return float64(allocBytes) / float64(count), float64(allocObjects) / float64(count), sites, poolArrayByteCount
 }
 
 // The status calls and the sync, each made 200 times after 20 to warm the
-// session: the bytes the tunnel allocates for one call are at most what the
-// call is charged, which is nothing. A call starts no goroutine: the tunnel
+// session: the bytes the tunnel allocates for one call stay under the call's
+// ceiling. A call starts no goroutine: the tunnel
 // has as many rpc goroutines after the calls as before.
 func TestMemoryBoundScratchDeviceRpcStatusCallsIos(t *testing.T) {
-	scratchDeviceSkipUnbounded(t, "the app's rpc calls, tunnel bytes a call, 10 runs: GetTunnelStarted 0.2 to 0.3 KiB, "+
-		"GetContractStatus 0.2 to 0.3 KiB, GetWindowStatus 0.9 to 1.0 KiB, GetClientLimitStatus 0.3 KiB, "+
-		"GetDnsResolverStatus 0.3 to 0.4 KiB, Sync 18.3 to 18.8 KiB; one call in flight a session (served "+
-		"serially), no goroutine a call; charged 0")
+	scratchDeviceSkipCeilingUnderRace(t)
 	if scratchDeviceInFreshProcess(t) {
 		return
 	}
 	_, app := scratchDeviceRpcTunnel(t)
 	const warmCount = 20
 	const count = 200
-	methods := []string{
-		"GetTunnelStarted", "GetContractStatus", "GetWindowStatus",
-		"GetClientLimitStatus", "GetDnsResolverStatus", "Sync",
+	methods := []struct {
+		name              string
+		measuredByteCount float64
+	}{
+		{name: "GetTunnelStarted", measuredByteCount: 151},
+		{name: "GetContractStatus", measuredByteCount: 169},
+		{name: "GetWindowStatus", measuredByteCount: 905},
+		{name: "GetClientLimitStatus", measuredByteCount: 224},
+		{name: "GetDnsResolverStatus", measuredByteCount: 240},
+		{name: "Sync", measuredByteCount: 17756},
 	}
 	allSites := []*scratchDeviceAllocSite{}
-	for _, method := range methods {
+	for _, c := range methods {
+		method := c.name
 		app.do(fmt.Sprintf("calls %s %d", method, warmCount), "^called 0 errors$")
 		goroutinesBefore := scratchDeviceRpcGoroutines()
-		byteCount, objectCount, sites := scratchDeviceRpcMeasure(count, func() {
+		byteCount, objectCount, sites, poolArrayByteCount := scratchDeviceRpcMeasure(count, func() {
 			app.do(fmt.Sprintf("calls %s %d", method, count), "^called 0 errors$")
 		})
 		goroutinesAfter := scratchDeviceRpcGoroutines()
 		allSites = append(allSites, sites...)
-		t.Logf("%s: %s and %.1f objects a call; goroutines %d before, %d after; top call sites:\n%s",
-			method, scratchDeviceKib(byteCount), objectCount, goroutinesBefore, goroutinesAfter,
+		t.Logf("%s: %.1f bytes and %.1f objects a call (%d bytes of pool arrays left out); goroutines %d before, %d after; top call sites:\n%s",
+			method, byteCount, objectCount, poolArrayByteCount, goroutinesBefore, goroutinesAfter,
 			scratchDeviceTopCallSites(sites, 8))
-		const chargedByteCount = 0
-		if chargedByteCount < byteCount {
-			t.Errorf("%s allocates %.0f bytes a call in the tunnel, charged %d", method, byteCount, chargedByteCount)
-		}
+		judgeScratchDeviceCeiling(t, "a call of "+method+" in the tunnel", byteCount, c.measuredByteCount)
 		if goroutinesBefore < goroutinesAfter {
 			t.Errorf("%s left %d rpc goroutines", method, goroutinesAfter-goroutinesBefore)
 		}
@@ -531,10 +601,9 @@ func TestMemoryBoundScratchDeviceRpcStatusCallsIos(t *testing.T) {
 // holds 32 frames), 16 times over. The tunnel serves them one at a time, so
 // the burst holds no goroutine of its own and leaves the heap where it was:
 // what the burst costs is the calls' garbage, the same bytes a call as one
-// at a time, charged nothing.
+// at a time, under the same ceiling.
 func TestMemoryBoundScratchDeviceRpcStatusBurstIos(t *testing.T) {
-	scratchDeviceSkipUnbounded(t, "a burst of 32 GetWindowStatus calls from the app, 10 runs: 0.9 to 1.0 KiB a call, 30 to 32 KiB a "+
-		"burst, all garbage; no goroutine and no heap kept; charged 0")
+	scratchDeviceSkipCeilingUnderRace(t)
 	if scratchDeviceInFreshProcess(t) {
 		return
 	}
@@ -543,7 +612,7 @@ func TestMemoryBoundScratchDeviceRpcStatusBurstIos(t *testing.T) {
 	const rounds = 16
 	app.do(fmt.Sprintf("burst GetWindowStatus %d", burstCount), "^bursted 0 errors$")
 	goroutinesBefore := scratchDeviceRpcGoroutines()
-	byteCount, objectCount, sites := scratchDeviceRpcMeasure(burstCount*rounds, func() {
+	byteCount, objectCount, sites, _ := scratchDeviceRpcMeasure(burstCount*rounds, func() {
 		for range rounds {
 			app.do(fmt.Sprintf("burst GetWindowStatus %d", burstCount), "^bursted 0 errors$")
 		}
@@ -556,17 +625,14 @@ func TestMemoryBoundScratchDeviceRpcStatusBurstIos(t *testing.T) {
 	if goroutinesBefore < goroutinesAfter {
 		t.Errorf("the bursts left %d rpc goroutines", goroutinesAfter-goroutinesBefore)
 	}
-	const chargedByteCount = 0
-	if chargedByteCount < byteCount*burstCount {
-		t.Errorf("a burst of %d allocates %.0f bytes in the tunnel, charged %d", burstCount, byteCount*burstCount, chargedByteCount)
-	}
+	judgeScratchDeviceCeiling(t, fmt.Sprintf("a call of a burst of %d in the tunnel", burstCount), byteCount, 901)
 }
 
 // The tunnel's change notifications to the app: 200 tunnel changes, each
-// delivered and answered before the next. A notification is charged nothing.
+// delivered and answered before the next. A notification stays under its
+// ceiling.
 func TestMemoryBoundScratchDeviceRpcNotificationsIos(t *testing.T) {
-	scratchDeviceSkipUnbounded(t, "a change notification to the app (TunnelChanged), 10 runs: 1.2 to 1.4 KiB in the tunnel, 0.25 "+
-		"KiB of it its log line; one queued a kind (coalesced); charged 0")
+	scratchDeviceSkipCeilingUnderRace(t)
 	if scratchDeviceInFreshProcess(t) {
 		return
 	}
@@ -584,17 +650,14 @@ func TestMemoryBoundScratchDeviceRpcNotificationsIos(t *testing.T) {
 		notify()
 	}
 	const count = 200
-	byteCount, objectCount, sites := scratchDeviceRpcMeasure(count, func() {
+	byteCount, objectCount, sites, _ := scratchDeviceRpcMeasure(count, func() {
 		for range count {
 			notify()
 		}
 	})
 	t.Logf("a tunnel change notification: %s and %.1f objects; top call sites:\n%s",
 		scratchDeviceKib(byteCount), objectCount, scratchDeviceTopCallSites(sites, 10))
-	const chargedByteCount = 0
-	if chargedByteCount < byteCount {
-		t.Errorf("a notification allocates %.0f bytes in the tunnel, charged %d", byteCount, chargedByteCount)
-	}
+	judgeScratchDeviceCeiling(t, "a notification in the tunnel", byteCount, 388)
 }
 
 // The sessions the tunnel serves at once (deviceRpcSettings.MaxSessionCount
@@ -609,18 +672,14 @@ const scratchDeviceRpcSessionBound = 4
 // (deviceRpcSettings.MaxSessionCount), the tunnel holds at most
 // scratchDeviceRpcSessionBound sessions' heap and goroutines however many the
 // app opened: the app's sessions here stay live, so those past the bound are
-// refused. What a session may queue (MuxMaxQueuedBytes each way, within the
-// device's MuxDeviceMaxQueuedBytes) would be charged.
+// refused. What one session allocates and keeps stays under its ceilings, and
+// what the sessions may queue together is the budget the device counts.
 func TestMemoryBoundScratchDeviceRpcSessionsIos(t *testing.T) {
-	scratchDeviceSkipUnbounded(t, "rpc sessions, 5 runs: a session allocates 126 to 128 KiB and keeps 52 to 53 KiB and 6 goroutines; "+
-		"16 live sessions opened one after another keep 173 to 174 KiB and 18 goroutines more than before them, 3 "+
-		"served beside the app's first and 13 refused at the bound of 4 (it was 856 to 862 KiB and 96 goroutines "+
-		"with no bound); the sessions of the 32-MiB device queue at most "+
-		"4 MiB each way together (MuxDeviceMaxQueuedBytes), one session up to all of it, 8 MiB; charged 0")
+	scratchDeviceSkipCeilingUnderRace(t)
 	if scratchDeviceInFreshProcess(t) {
 		return
 	}
-	_, app := scratchDeviceRpcTunnel(t)
+	device, app := scratchDeviceRpcTunnel(t)
 	const sessionCount = 16
 	app.do("sessions 1", "^opened 1 refused 0$")
 	app.do("close-sessions", "^closed$")
@@ -658,10 +717,12 @@ func TestMemoryBoundScratchDeviceRpcSessionsIos(t *testing.T) {
 		t.Errorf("%d sessions keep %d bytes, one keeps %d: past %d sessions' worth, the heap grows with the sessions",
 			sessionCount, allInUse, oneInUse, scratchDeviceRpcSessionBound)
 	}
-	settings := defaultDeviceRpcSettings()
-	const chargedByteCount = 0
-	if queued := 2 * settings.maxQueuedBytes(); chargedByteCount < queued {
-		t.Errorf("a session may queue %d bytes, charged %d", queued, chargedByteCount)
+	judgeScratchDeviceCeiling(t, "opening a session", float64(oneAllocBytes), 125088)
+	judgeScratchDeviceCeiling(t, "keeping a session open", float64(oneInUse), 53416)
+	settings := newDeviceLocalRpcSettings(device)
+	usage := device.MemoryUsed()
+	if queued := 2 * settings.MuxDeviceMaxQueuedBytes; queued <= 0 || usage.RpcQueueBudgetByteCount != queued {
+		t.Errorf("the sessions may queue %d bytes together, and the device counts a budget of %d", queued, usage.RpcQueueBudgetByteCount)
 	}
 }
 
@@ -671,13 +732,10 @@ func TestMemoryBoundScratchDeviceRpcSessionsIos(t *testing.T) {
 // each delivered and answered before the next. The app syncs as its remote
 // does, so the notification is the epoch's change, not the whole window
 // (device_rpc_block_action_window.go). The tunnel's bytes an epoch, its own
-// rebuild of the window and the notification's conversion and encoding, are
-// at most what the epoch is charged, which is nothing.
+// list of the window and the notification's conversion and encoding, stay under
+// the epoch's ceiling.
 func TestMemoryBoundScratchDeviceRpcBlockActionWindowNotificationsIos(t *testing.T) {
-	scratchDeviceSkipUnbounded(t, "a block action epoch (at most one a second) with the window full (256) and the app listening, as "+
-		"the iOS app's BlockActionsStore does in the foreground, 10 runs: 7.9 to 8.4 KiB in the tunnel, 1.8 to 2.4 KiB "+
-		"of it the notification (the epoch's one action as a delta; the whole window was 506 KiB, 500 KiB of it the "+
-		"notification), the rest the device's rebuild of its window; one queued (coalesced); charged 0")
+	scratchDeviceSkipCeilingUnderRace(t)
 	if scratchDeviceInFreshProcess(t) {
 		return
 	}
@@ -721,10 +779,7 @@ func TestMemoryBoundScratchDeviceRpcBlockActionWindowNotificationsIos(t *testing
 	t.Logf("a block action epoch with %d in the window and the app listening: %s and %.0f objects, %s of it the notification; top call sites:\n%s",
 		limit, scratchDeviceKib(float64(epochBytes)/count), float64(epochObjects)/count,
 		scratchDeviceKib(float64(rpcBytes)/count), scratchDeviceTopCallSites(epochSites, 10))
-	const chargedByteCount = 0
-	if chargedByteCount < epochBytes/count {
-		t.Errorf("a block action epoch with the app listening allocates %d bytes in the tunnel, charged %d", epochBytes/count, chargedByteCount)
-	}
+	judgeScratchDeviceCeiling(t, "a block action epoch with the app listening", float64(epochBytes)/count, 5069)
 }
 
 // The dns lookup window the app's dns screen follows, sent to the app at each
@@ -733,13 +788,10 @@ func TestMemoryBoundScratchDeviceRpcBlockActionWindowNotificationsIos(t *testing
 // answered before the next. The app syncs as its remote does, so the
 // notification is the epoch's change, not the whole window
 // (device_rpc_dns_lookup_window.go). The tunnel's bytes an epoch, its own
-// window and the notification's conversion and encoding, are at most what the
-// epoch is charged, which is nothing.
+// window and the notification's conversion and encoding, stay under the epoch's
+// ceiling.
 func TestMemoryBoundScratchDeviceRpcDnsLookupWindowNotificationsIos(t *testing.T) {
-	scratchDeviceSkipUnbounded(t, "a dns lookup epoch (at most one a second) with the window full (256) and the app listening, "+
-		"as the dns screen does, 10 runs: 4.2 to 4.5 KiB in the tunnel, 1.3 to 1.6 KiB of it the notification (the "+
-		"epoch's one lookup as a delta; the whole window was 196 to 202 KiB, 193 to 200 KiB of it the notification), "+
-		"the rest the lookup itself and the window the device builds for its listener; one queued (coalesced); charged 0")
+	scratchDeviceSkipCeilingUnderRace(t)
 	if scratchDeviceInFreshProcess(t) {
 		return
 	}
@@ -784,8 +836,5 @@ func TestMemoryBoundScratchDeviceRpcDnsLookupWindowNotificationsIos(t *testing.T
 	t.Logf("a dns lookup epoch with %d in the window and the app listening: %s and %.0f objects, %s of it the notification; top call sites:\n%s",
 		limit, scratchDeviceKib(float64(epochBytes)/count), float64(epochObjects)/count,
 		scratchDeviceKib(float64(rpcBytes)/count), scratchDeviceTopCallSites(epochSites, 10))
-	const chargedByteCount = 0
-	if chargedByteCount < epochBytes/count {
-		t.Errorf("a dns lookup epoch with the app listening allocates %d bytes in the tunnel, charged %d", epochBytes/count, chargedByteCount)
-	}
+	judgeScratchDeviceCeiling(t, "a dns lookup epoch with the app listening", float64(epochBytes)/count, 3778)
 }

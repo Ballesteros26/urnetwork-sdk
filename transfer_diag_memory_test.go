@@ -178,7 +178,8 @@ func TestTransferDiagTransferHierarchyEvidenceAndZeroTeardown(t *testing.T) {
 	payload := decodeCarrierDiagnostic(t, transferDiagTransferBudget(device.MemoryUsed(), 123))
 	for key, want := range map[string]any{
 		"part": "memory_device_transfer", "unix_millis": float64(123),
-		"transfer_root_total_bytes":     float64(13 * 1024 * 1024),
+		// 13 of the 20 MiB, less the connect ledger's thirty-second of the target
+		"transfer_root_total_bytes":     float64(13*1024*1024 - 20*1024*1024/32 - 20*1024*1024/64),
 		"transfer_root_used_bytes":      float64(clientBytes + providerBytes + natBytes),
 		"transfer_root_reserved_bytes":  float64(clientBytes + providerBytes + natBytes),
 		"transfer_root_released_bytes":  float64(0),
@@ -277,7 +278,7 @@ func TestTransferDiagnosticDeviceConstructorAttachesBeforeProvider(t *testing.T)
 func TestTransferDiagnosticSnapshotJoinedAndReadOnly(t *testing.T) {
 	device, _ := transferMemoryTestDevice(t, 20*1024*1024)
 	device.transferDiagStats = &connect.P2pDataPlaneStats{}
-	device.memorySampler = &mobileMemorySampler{}
+	device.memorySampler = newMobileMemorySampler()
 	device.memorySampler.record(mobileMemorySample{UnixMillis: 7})
 	if !device.transferMemory.client.TryReserve(123) {
 		t.Fatal("fixture reservation refused")
@@ -352,7 +353,7 @@ func TestTransferDiagnosticSnapshotJoinedAndReadOnly(t *testing.T) {
 func TestTransferDiagnosticSnapshotBoundAndUnavailable(t *testing.T) {
 	for _, device := range []*DeviceLocal{
 		{}, {transferDiagStats: &connect.P2pDataPlaneStats{}},
-		{transferDiagStats: &connect.P2pDataPlaneStats{}, memorySampler: &mobileMemorySampler{}},
+		{transferDiagStats: &connect.P2pDataPlaneStats{}, memorySampler: newMobileMemorySampler()},
 	} {
 		if result, err := device.TransferDiagnosticSnapshotJson(); result != "" || !errors.Is(err, errTransferDiagnosticUnavailable) {
 			t.Fatal("incomplete mobile evidence must fail closed")
@@ -382,7 +383,7 @@ func BenchmarkTransferDiagnosticSnapshot(b *testing.B) {
 	device := &DeviceLocal{
 		settings: settings, dnsMemoryTarget: connect.NewMemoryTarget(0),
 		platformTransportBudget: connect.NewPlatformTransportBudget(0, 0),
-		memorySampler:           &mobileMemorySampler{}, transferDiagStats: &connect.P2pDataPlaneStats{},
+		memorySampler:           newMobileMemorySampler(), transferDiagStats: &connect.P2pDataPlaneStats{},
 	}
 	b.ReportAllocs()
 	for b.Loop() {
@@ -398,7 +399,7 @@ func BenchmarkTransferDiagnosticSnapshot(b *testing.B) {
 func TestTransferDiagMemoryPartNamesEveryRuntimeClass(t *testing.T) {
 	device, _ := transferMemoryTestDevice(t, 32*1024*1024)
 	device.transferDiagStats = &connect.P2pDataPlaneStats{}
-	device.memorySampler = &mobileMemorySampler{}
+	device.memorySampler = newMobileMemorySampler()
 	runtime.GC()
 	batch, err := device.TransferDiagnosticSnapshotJson()
 	if err != nil {
